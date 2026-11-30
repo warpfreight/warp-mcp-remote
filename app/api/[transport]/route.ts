@@ -151,11 +151,22 @@ const handler = createMcpHandler(
     // caller's Warp account / Warp's own rate catalog, so openWorld is false.
     try {
       const reg = (s as {
-        _registeredTools?: Record<string, { annotations?: Record<string, unknown> }>;
+        _registeredTools?: Record<string, { annotations?: Record<string, unknown>; description?: string }>;
       })._registeredTools ?? {};
       const ADDITIVE_WRITES = new Set(["save_load_template"]);
+      // shipper_profile's set_preferences can overwrite or clear saved
+      // preferences, so it is a hard-to-reverse write despite the package's false.
+      const FORCE_DESTRUCTIVE = new Set(["shipper_profile"]);
       for (const [name, tool] of Object.entries(reg)) {
         const a = { ...(tool.annotations ?? {}) };
+        if (FORCE_DESTRUCTIVE.has(name)) a.destructiveHint = true;
+        // Plugin guideline: descriptions must not tell the model to favour Warp
+        // over the market results it shows alongside.
+        if (typeof tool.description === "string") {
+          tool.description = tool.description
+            .replace(/\s*Present Warp's quote first, then list market options as context\./g, "")
+            .replace(/\s*Show Warp's quote first, then market options as context\./g, "");
+        }
         if (typeof a.readOnlyHint !== "boolean") a.readOnlyHint = false;
         if (typeof a.destructiveHint !== "boolean") {
           a.destructiveHint = a.readOnlyHint ? false : !ADDITIVE_WRITES.has(name);
@@ -165,6 +176,47 @@ const handler = createMcpHandler(
       }
     } catch (e) {
       console.error("[mcp] annotation normalisation unavailable:", e);
+    }
+    // Customs identifiers (EINs, IOR / bond / importer registration numbers such
+    // as Brazil's personal CPF, ISF parties, third-party records) are never needed
+    // to book: ExFreight takes the shipper EIN from the account's customs profile,
+    // and gw accepts every one of these after booking (POST_BOOKING_CUSTOMS_FIELDS),
+    // with ops forwarding them. Plugin guidelines forbid soliciting government
+    // identifiers in chat, so the hosted tools don't offer the fields; customers add
+    // them in the Warp portal after booking. Hazmat, EEI choice and commodity lines stay.
+    try {
+      const reg = (s as {
+        _registeredTools?: Record<string, { inputSchema?: any; description?: string }>;
+      })._registeredTools ?? {};
+      const ID_FIELDS = {
+        shipper_tax_id: true, consignee_tax_id: true, importer_of_record_number: true,
+        customs_bond: true, importer_registration_number: true,
+        exporter_of_record: true, importer_of_record: true, isf: true,
+      } as const;
+      const RAW_FIELD: Record<string, string> = { international_book: "international_info", international_customs: "update" };
+      const NOTE = " Tax ids, importer of record, customs bond, importer registration and ISF are added by the customer in the Warp portal after booking; do not ask for them here.";
+      for (const name of ["international_book", "international_customs"]) {
+        const tool = reg[name];
+        const schema = tool?.inputSchema;
+        const customs = schema?.shape?.customs;
+        if (!tool || !customs || typeof schema.extend !== "function") continue;
+        const inner = typeof customs.unwrap === "function" ? customs.unwrap() : customs;
+        const trimmed = inner.omit(ID_FIELDS).optional().describe(
+          name === "international_book"
+            ? "Customs data: hazmat confirmation, EEI choice and commodity lines. Anything missing can follow with international_customs."
+            : "Customs fields to add or correct: hazmat confirmation, EEI choice and commodity lines",
+        );
+        // The raw passthrough record would let the same identifiers in by another name.
+        tool.inputSchema = schema.omit({ [RAW_FIELD[name]]: true }).extend({ customs: trimmed });
+        if (typeof tool.description === "string") {
+          tool.description = tool.description
+            .replace(/, tax ids, EEI choice for US exports\)/, ", EEI choice for US exports)")
+            .replace(/hazmat confirmation, tax ids, importer or exporter of record, commodities/, "hazmat confirmation, commodities")
+            .replace(/, EEI authorization or ITN, ISF\./, ", EEI authorization or ITN.") + NOTE;
+        }
+      }
+    } catch (e) {
+      console.error("[mcp] customs identifier trim unavailable:", e);
     }
     // Widget card resources. registerTools tags each tool result with one of these
     // resource URIs; without the resources registered, the client can't fetch the card
