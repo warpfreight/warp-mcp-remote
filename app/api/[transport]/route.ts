@@ -143,6 +143,29 @@ const handler = createMcpHandler(
     } catch (e) {
       console.error("[mcp] anonymous tool-gating unavailable:", e);
     }
+    // OpenAI plugin review (guideline 6.3) requires readOnlyHint, destructiveHint
+    // and openWorldHint as explicit booleans on every tool; warp-agent-mcp leaves
+    // some unset. Fill only the gaps, never override a value the package set:
+    // read-only tools are non-destructive, writes default to destructive except
+    // the purely additive template save, and every tool is confined to the
+    // caller's Warp account / Warp's own rate catalog, so openWorld is false.
+    try {
+      const reg = (s as {
+        _registeredTools?: Record<string, { annotations?: Record<string, unknown> }>;
+      })._registeredTools ?? {};
+      const ADDITIVE_WRITES = new Set(["save_load_template"]);
+      for (const [name, tool] of Object.entries(reg)) {
+        const a = { ...(tool.annotations ?? {}) };
+        if (typeof a.readOnlyHint !== "boolean") a.readOnlyHint = false;
+        if (typeof a.destructiveHint !== "boolean") {
+          a.destructiveHint = a.readOnlyHint ? false : !ADDITIVE_WRITES.has(name);
+        }
+        if (typeof a.openWorldHint !== "boolean") a.openWorldHint = false;
+        tool.annotations = a;
+      }
+    } catch (e) {
+      console.error("[mcp] annotation normalisation unavailable:", e);
+    }
     // Widget card resources. registerTools tags each tool result with one of these
     // resource URIs; without the resources registered, the client can't fetch the card
     // HTML and shows "There was a problem displaying content from Warp". Mirrors
